@@ -327,6 +327,8 @@ async function apiFetch(url, init) {
   let e;
   if (res.status === 429) e = Object.assign(apiErr('rate_limited', msg), quotaInfo(body, url));
   else if (res.status === 401 || res.status === 403 || /api key/i.test(msg)) e = apiErr('bad_key', msg);
+  else if (res.status === 404 || /no longer available|not found for API version|not supported for generateContent|does not exist|was not found/i.test(msg))
+    e = Object.assign(apiErr('gone', msg), { next: (msg.match(/\buse (?:models\/)?((?:gemini|gemma)-[a-z0-9.-]*[a-z0-9])/i) || [])[1] || '' });   // the model is listed but this key can't use it
   else if (res.status === 503 || res.status === 529 || /overloaded|high demand|unavailable/i.test(msg)) e = apiErr('busy', msg);   // the service itself is swamped: nothing wrong with the key or the request
   else e = apiErr('upstream_error', msg);
   e.status = res.status;
@@ -339,9 +341,9 @@ function quotaInfo(body, url) {
   (Array.isArray(er.details) ? er.details : []).forEach(d => {
     const t = String((d && d['@type']) || '');
     if (/RetryInfo/.test(t)) q.retry = parseFloat(d.retryDelay) || 0;
-    if (/QuotaFailure/.test(t)) (d.violations || []).forEach(v => { if (/PerDay|Daily/i.test(String(v.quotaId || '')) || String(v.quotaValue) === '0') q.daily = true; });
+    if (/QuotaFailure/.test(t)) (d.violations || []).forEach(v => { const z = String(v.quotaValue) === '0'; if (z) q.zero = true; if (z || /PerDay|Daily/i.test(String(v.quotaId || ''))) q.daily = true; });
   });
-  if (/limit:\s*0\b/.test(msg)) q.daily = true;              // no free allowance at all for this model
+  if (/limit:\s*0\b/.test(msg)) q.daily = q.zero = true;    // no free allowance at all for this model (paid tier only)
   if (!q.retry) { const r = msg.match(/(?:retry|try again) in ([\d.]+)\s*(ms|s)\b/i); if (r) q.retry = parseFloat(r[1]) / (r[2] === 'ms' ? 1000 : 1); }
   return q;
 }
@@ -406,11 +408,23 @@ function nextPacificMidnight(now) {
 function markLimited(m, e) {
   const now = Date.now(), st = limStore();
   for (const k in st) if (!(st[k].until > now)) delete st[k];
-  if (e.daily) { const mid = nextPacificMidnight(now); st[limId(m)] = { until: mid + 5 * 60000, show: mid, daily: true }; }   // a few minutes' grace after the reset
+  if (e.daily) { const mid = nextPacificMidnight(now); st[limId(m)] = { until: mid + 5 * 60000, show: mid, daily: true, zero: !!e.zero }; }   // a few minutes' grace after the reset
   else { const t = now + Math.min(90, Math.max(3, e.retry || 30)) * 1000; st[limId(m)] = { until: t, show: t, daily: false }; }
   try { localStorage.setItem(LIM_KEY, JSON.stringify(st)); } catch (x) {}
 }
 function clearLimit(m) { const st = limStore(); delete st[limId(m)]; try { localStorage.setItem(LIM_KEY, JSON.stringify(st)); } catch (x) {} }
+// models the key can no longer use stay out of the order and the pickers for a week, or until the key is checked again
+function markGone(m, next) {
+  const st = limStore(), t = Date.now() + 7 * 86400000;
+  st[limId(m)] = { until: t, show: t, gone: true, next: next || '' };
+  try { localStorage.setItem(LIM_KEY, JSON.stringify(st)); } catch (x) {}
+}
+const goneOf = m => { const L = limitOf(m); return !!(L && L.gone); };
+function clearGone() {
+  const st = limStore(), pre = CONN.provider + ':' + keyTag() + ':';
+  for (const k in st) if (k.indexOf(pre) === 0 && st[k].gone) delete st[k];
+  try { localStorage.setItem(LIM_KEY, JSON.stringify(st)); } catch (x) {}
+}
 function resetLabel(t) {
   const d = new Date(t), now = new Date(), tm = new Date(now.getTime() + 86400000);
   const time = d.toLocaleTimeString('ko-KR', { hour: 'numeric', minute: '2-digit' });
@@ -434,7 +448,7 @@ function fallbackOrder(first, audio) {
     if (audio) pool = pool.filter(m => !isGemma(m));
     pool = pool.map((m, i) => [m, rankOf(m), i]).sort((a, b) => a[1] - b[1] || a[2] - b[2]).map(x => x[0]);
   } else pool = pool.filter(m => !/(^|-)pro\b|research|search|realtime/.test(m));   // never wander onto a premium model on a paid account
-  const out = first.concat(pool).filter((m, i, a) => m && a.indexOf(m) === i);
+  const out = first.concat(pool).filter((m, i, a) => m && a.indexOf(m) === i && !goneOf(m));
   return CONN.provider === 'gemini' ? out : out.slice(0, 3);
 }
 const textOrder = want => fallbackOrder([want], false);
@@ -446,23 +460,42 @@ function hearOrder() {
 let lastNotice = '';
 function switchNotice(want, m, cause) {
   const L = limitOf(want);
-  let msg = L ? (L.daily ? `${want} 모델은 오늘 무료 한도를 다 썼어요. ${resetLabel(L.show)}까지는 ${m} 모델로 이어서 할게요.` : `${want} 모델이 잠깐 한도에 걸려서 이번에는 ${m} 모델이 답했어요.`)
+  let msg = L && L.gone ? `${want} 모델은 이 키로는 더 이상 쓸 수 없어서 ${m} 모델이 대신 답했어요.`
+    : L && L.zero ? `${want} 모델은 무료로는 쓸 수 없어서 ${m} 모델이 대신 답했어요.`
+    : L ? (L.daily ? `${want} 모델은 오늘 무료 한도를 다 썼어요. ${resetLabel(L.show)}까지는 ${m} 모델로 이어서 할게요.` : `${want} 모델이 잠깐 한도에 걸려서 이번에는 ${m} 모델이 답했어요.`)
     : cause && cause.code === 'busy' ? `${want} 모델에 요청이 몰려서 이번에는 ${m} 모델이 대신 답했어요.` : `${want} 모델이 응답하지 않아서 이번에는 ${m} 모델이 대신 답했어요.`;
   if (isGemma(m)) msg += ' Gemma는 가벼운 공개 모델이라 답이 조금 단순할 수 있어요.';
   if (msg !== lastNotice) { lastNotice = msg; toast(msg); }
 }
-function outOfModels(order, err) {
+// when a saved model turns out to be unusable for this key, switch the saved choice to Google's suggestion or what just worked
+function settleGone(m) {
+  const c = conn();
+  let note = '', changed = false;
+  if (c.model && goneOf(c.model)) {
+    const to = [limitOf(c.model).next, m].concat(fallbackOrder([], false)).find(x => x && !goneOf(x) && !isGemma(x));
+    if (to) { note = `${c.model} 모델은 이 키로는 더 이상 쓸 수 없어서 기본 모델을 ${to} 모델로 바꿨어요.`; c.model = to; if (!c.list.includes(to)) c.list.push(to); changed = true; }
+  }
+  if (c.grade && goneOf(c.grade)) { c.grade = ''; changed = true; }
+  if (c.hear && goneOf(c.hear)) { c.hear = ''; changed = true; }
+  if (changed) { saveConn(); paintCaps(); }
+  if (note) { lastNotice = note; toast(note); }
+}
+function outOfModels(order, errs) {
   const lims = order.map(limitOf);
   if (lims.length && lims.every(Boolean)) {
-    return Object.assign(apiErr('rate_limited', ''), { all: true, daily: lims.every(l => l.daily), show: Math.min.apply(null, lims.map(l => l.show || l.until)) });
+    const live = lims.filter(l => !l.gone);
+    if (!live.length) return apiErr('no_models');
+    return Object.assign(apiErr('rate_limited', ''), { all: true, daily: live.every(l => l.daily), show: Math.min.apply(null, live.map(l => l.show || l.until)) });
   }
-  return err || apiErr('upstream_error');
+  const real = errs.filter(e => e.code !== 'gone');           // say what actually blocked the request, not that an old model is retired
+  return real.find(e => e.code === 'busy') || real.pop() || errs.pop() || apiErr('upstream_error');
 }
 const MAX_TRIES = 10;
 // Runs one request, moving down the model order when a model is spent, swamped or failing on the server side.
 async function withFallback(order, run, signal, opts) {
-  const o = opts || {}, want = order[0];
-  let err = null, cause = null, again = true, tries = 0;
+  const o = opts || {}, want = order[0], errs = [];
+  order = order.slice();
+  let cause = null, again = true, tries = 0;
   for (let i = 0; i < order.length && tries < (o.max || MAX_TRIES); i++) {
     const m = order[i];
     if (signal && signal.aborted) throw apiErr('cancelled');
@@ -471,10 +504,17 @@ async function withFallback(order, run, signal, opts) {
     try {
       const out = await run(m);
       if (m !== want) switchNotice(want, m, cause);
+      settleGone(m);
       return out;
     } catch (e) {
       if (e.code === 'cancelled' || (signal && signal.aborted)) throw apiErr('cancelled');
-      err = e; if (m === want) cause = e;
+      e.model = m; errs.push(e); if (m === want) cause = e;
+      if (e.code === 'gone') {                 // remember it, and try the replacement Google names right after
+        markGone(m, e.next); tries--;
+        const nx = e.next, k = order.indexOf(nx);
+        if (nx && nx !== m && !limitOf(nx) && !(o.audio && isGemma(nx)) && (k === -1 || k > i)) { if (k > i) order.splice(k, 1); order.splice(i + 1, 0, nx); }
+        continue;
+      }
       if (e.code === 'rate_limited' && !e.billing) { markLimited(m, e); continue; }
       if (e.code === 'busy' && m === want && again) { again = false; tries--; await pause(1500, signal); i--; continue; }   // a spike often clears within moments
       if (e.code === 'busy' || (e.code === 'upstream_error' && e.status >= 500)) continue;
@@ -482,7 +522,7 @@ async function withFallback(order, run, signal, opts) {
       throw e;
     }
   }
-  throw outOfModels(order, err);
+  throw outOfModels(order, errs);
 }
 async function callModel(prompt, opts) {
   const c = conn(), signal = opts && opts.signal;
@@ -619,7 +659,7 @@ async function transcribe(blob, signal, about) {
   if (!conn().key) throw apiErr('no_key');
   const order = hearOrder();
   if (!order.length) throw apiErr('no_model');
-  const run = m => hearWith(m, blob, signal, about), opts = { max: 4, anyError: true };   // each try uploads the recording again, so fewer
+  const run = m => hearWith(m, blob, signal, about), opts = { max: 4, anyError: true, audio: true };   // each try uploads the recording again, so fewer
   try { return await withFallback(order, run, signal, opts); }
   catch (e) {
     if (e.all) e.audio = true;
@@ -780,6 +820,8 @@ function aiError(e) {
   if (c === 'no_key' || c === 'no_model') return 'API 키와 모델이 아직 없어요. 처음 화면의 AI 연결에서 키를 넣고 연결 확인을 눌러 주세요.';
   if (c === 'bad_key') return 'API 키가 맞지 않거나 권한이 없어요. 처음 화면의 AI 연결에서 키를 확인해 주세요.' + tail;
   if (c === 'network') return 'AI 서버에 연결하지 못했어요. 인터넷 연결을 확인한 뒤 다시 눌러 주세요.' + tail;
+  if (c === 'gone') return `${e.model || '이'} 모델은 이 키로는 더 이상 쓸 수 없어요. 다른 모델로 바꿔 주세요.`;
+  if (c === 'no_models') return `이 키로 쓸 수 있는 ${STANDALONE ? PROVIDERS[CONN.provider] + ' ' : ''}모델을 찾지 못했어요. 처음 화면의 AI 연결에서 연결 확인을 다시 눌러 주세요.`;
   if (c === 'busy') return `지금 ${STANDALONE ? PROVIDERS[CONN.provider] : 'AI'} 서버에 요청이 몰려서 답을 받지 못했어요. 키나 설정 문제가 아니에요. 잠시 뒤에 다시 누르거나 다른 모델로 바꿔 주세요.`;
   if (c === 'rate_limited' && STANDALONE) {
     const P = PROVIDERS[CONN.provider];
@@ -976,32 +1018,34 @@ function paintSetup() {
 const startLabel = () => (S.prefs.mode === 'study' ? '새 문제로 학습 시작' : '새 문제로 시험 시작');
 // picker shown under an AI error: preselects a model that can answer now; the button applies it and runs the request again
 function swapHtml(where, kind, e) {
-  if (!STANDALONE || !e || e.billing || !['rate_limited', 'busy', 'upstream_error', 'empty_completion'].includes(e.code)) return '';
-  const c = conn(), list = kind === 'hear' ? c.list.filter(m => !isGemma(m)) : c.list;
+  if (!STANDALONE || !e || e.billing || !['rate_limited', 'busy', 'upstream_error', 'empty_completion', 'gone'].includes(e.code)) return '';
+  const c = conn(), cur = kind === 'grade' ? (c.grade || c.model) : c.model;
+  const list = fallbackOrder([cur], kind === 'hear');               // recommended order; models this key can't use are left out
   if (list.length < 2 || list.every(limitOf)) return '';          // nothing to switch to until the allowances reset
-  const cur = kind === 'grade' ? (c.grade || c.model) : c.model;
   const pick = list.find(m => m !== cur && !limitOf(m)) || cur;
-  const tag = m => { const L = limitOf(m); return L ? (L.daily ? ' · 오늘 한도 끝' : ' · 잠깐 한도') : m === cur ? ' · 지금 모델' : isGemma(m) ? ' · 공개 모델' : ''; };
+  const tag = m => { const L = limitOf(m); return L ? (L.zero ? ' · 무료로는 못 씀' : L.daily ? ' · 오늘 한도 끝' : ' · 잠깐 한도') : m === cur ? ' · 지금 모델' : isGemma(m) ? ' · 공개 모델' : ''; };
   return `<div class="swap">
     <label class="field" for="swap-${where}"><span>다른 모델로 바꾸기</span>
       <select id="swap-${where}" data-kind="${kind}">${list.map(m => `<option value="${esc(m)}"${m === pick ? ' selected' : ''}>${esc(m)}${tag(m)}</option>`).join('')}</select></label>
     <button type="button" class="btn" data-retry="${where}">이 모델로 다시 시도</button>
   </div>`;
 }
+function applySwap(sel) {
+  const c = conn(), m = sel.value, L = limitOf(m);
+  if (sel.dataset.kind === 'grade') c.grade = m === c.model ? '' : m; else c.model = m;
+  if (L && !L.daily && !L.gone) clearLimit(m);    // the person chose to try it again now
+  saveConn(); paintCaps();
+  const top = $('#aiModel'); if (top && sel.dataset.kind !== 'grade') top.value = m;
+}
 function retryWith(where) {
   const sel = $('#swap-' + where);
-  if (sel) {
-    const c = conn(), m = sel.value, L = limitOf(m);
-    if (sel.dataset.kind === 'grade') c.grade = m === c.model ? '' : m; else c.model = m;
-    if (L && !L.daily) clearLimit(m);              // the person chose to try it again now
-    saveConn(); paintCaps();
-  }
+  if (sel) applySwap(sel);
   ({ fb: studyFeedback, gen: startExam, grade: grade }[where] || (() => {}))();
 }
 function connHtml() {
   if (!STANDALONE) return '';
   const c = conn();
-  const opts = (sel, first, audio) => (first ? `<option value="">${first}</option>` : '') + c.list.filter(m => !audio || !isGemma(m)).map(m => `<option value="${esc(m)}"${m === sel ? ' selected' : ''}>${esc(m)}</option>`).join('');
+  const opts = (sel, first, audio) => (first ? `<option value="">${first}</option>` : '') + c.list.filter(m => (!audio || !isGemma(m)) && !goneOf(m)).map(m => `<option value="${esc(m)}"${m === sel ? ' selected' : ''}>${esc(m)}</option>`).join('');
   return `<section class="sheet" id="aiSheet">
     <div class="step"><h2>AI Connection</h2><span class="stepko">AI 연결</span></div>
     ${seg('provider', [['gemini', 'Gemini'], ['openai', 'OpenAI']], CONN.provider)}
@@ -1025,7 +1069,7 @@ async function checkKey() {
   try {
     const list = await listModels(p, c.key);
     if (!list.length) throw apiErr('upstream_error', '쓸 수 있는 모델이 목록에 없어요');
-    c.list = list; c.lv = LIST_VER;
+    c.list = list; c.lv = LIST_VER; clearGone();
     // default to a mid-priced model, never silently to the most expensive one
     if (!list.includes(c.model)) c.model = list.find(m => (p === 'gemini' ? /flash/ : /terra/).test(m) && !/lite|preview|exp/.test(m)) || list[0];
     if (!list.includes(c.grade)) c.grade = '';
@@ -1548,6 +1592,7 @@ app.addEventListener('change', e => {
   if (e.target.id === 'aiModel') { conn().model = e.target.value; saveConn(); paintCaps(); }
   if (e.target.id === 'aiGrade') { conn().grade = e.target.value; saveConn(); }
   if (e.target.id === 'aiHear') { conn().hear = e.target.value; saveConn(); }
+  if (/^swap-/.test(e.target.id || '')) applySwap(e.target);     // picking a model takes effect at once, whichever button is pressed next
 });
 app.addEventListener('input', e => {
   if (e.target.id === 'apiKey') { conn().key = e.target.value.trim(); saveConn(); paintCaps(); return; }
