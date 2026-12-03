@@ -1025,7 +1025,7 @@ async function checkKey() {
   try {
     const list = await listModels(p, c.key);
     if (!list.length) throw apiErr('upstream_error', '쓸 수 있는 모델이 목록에 없어요');
-    c.list = list;
+    c.list = list; c.lv = LIST_VER;
     // default to a mid-priced model, never silently to the most expensive one
     if (!list.includes(c.model)) c.model = list.find(m => (p === 'gemini' ? /flash/ : /terra/).test(m) && !/lite|preview|exp/.test(m)) || list[0];
     if (!list.includes(c.grade)) c.grade = '';
@@ -1556,7 +1556,14 @@ app.addEventListener('input', e => {
   if (S.exam.mode === 'study') syncExam();
 });
 
-function boot(data) { adopt(data && data.prefs ? data : store.get()); render(); }
+// a Gemini model list saved before Gemma could join the fallback order is fetched again once, quietly
+const LIST_VER = 2;
+function refreshListOnce() {
+  const c = CONN.gemini;
+  if (!STANDALONE || !c.key || !c.list.length || c.lv === LIST_VER) return;
+  listModels('gemini', c.key).then(list => { if (list.length) { c.list = list; c.lv = LIST_VER; saveConn(); } }).catch(() => {});
+}
+function boot(data) { adopt(data && data.prefs ? data : store.get()); render(); refreshListOnce(); }
 const hot = window.claude && window.claude.hot;
 try { if (hot && hot.snapshot) hot.snapshot(() => S); } catch (e) {}
 if (hot && hot.ready) hot.ready(boot); else boot((hot && hot.data) || null);
