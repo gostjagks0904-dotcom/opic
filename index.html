@@ -305,6 +305,42 @@ function adopt(data) {
 const STANDALONE = !(window.claude && typeof window.claude.use === 'function');
 const WAIT_SCALE = Math.min(1, Math.max(0.001, +window.__OPIC_TEST_WAIT || 1));   // 1 in real use
 const secs = n => n * 1000 * WAIT_SCALE;
+/* iPhone pauses a page that is not on screen and drops its open connections. Time limits therefore count only
+   time on screen, and a request cut off while you were away is asked again when you come back. */
+let lastAway = 0;
+document.addEventListener('visibilitychange', () => { if (document.hidden) lastAway = Date.now(); });
+(() => { let beat = Date.now(); setInterval(() => { const now = Date.now(); if (now - beat > 4000) lastAway = now; beat = now; }, 1000); })();   // a long gap between beats: the page was paused
+const awaySince = t => document.hidden || lastAway >= t;
+function visibleClock() {
+  let used = 0, last = Date.now();
+  const iv = setInterval(() => { const now = Date.now(), gap = now - last; last = now; if (!document.hidden && gap < 2500) used += gap; }, 250);
+  return { used: () => used, stop: () => clearInterval(iv) };
+}
+function visibleTimer(ms, fn) {
+  const c = visibleClock(), iv = setInterval(() => { if (c.used() >= ms) { stop(); fn(); } }, 250);
+  function stop() { clearInterval(iv); c.stop(); }
+  return stop;
+}
+function whenVisible(signal) {
+  return new Promise((res, rej) => {
+    if (!document.hidden) return res();
+    const on = () => { if (!document.hidden) { document.removeEventListener('visibilitychange', on); res(); } };
+    document.addEventListener('visibilitychange', on);
+    if (signal) signal.addEventListener('abort', () => { document.removeEventListener('visibilitychange', on); rej({ code: 'cancelled', message: 'cancelled' }); }, { once: true });
+  });
+}
+// waits ms of time on screen, or ends at once when the page comes back on screen after being away
+function visiblePause(ms, signal) {
+  return new Promise((res, rej) => {
+    let away = document.hidden;
+    const c = visibleClock();
+    const end = () => { clearInterval(iv); c.stop(); document.removeEventListener('visibilitychange', on); };
+    const on = () => { if (document.hidden) away = true; else if (away) { end(); res(); } };
+    const iv = setInterval(() => { if (c.used() >= ms) { end(); res(); } }, 250);
+    document.addEventListener('visibilitychange', on);
+    if (signal) signal.addEventListener('abort', () => { end(); rej({ code: 'cancelled', message: 'cancelled' }); }, { once: true });
+  });
+}
 const CONN_KEY = 'opic-ai-conn-v1';
 const PROVIDERS = { gemini: 'Gemini', openai: 'OpenAI' };
 let CONN = { provider: 'gemini', gemini: { key: '', model: '', grade: '', list: [] }, openai: { key: '', model: '', grade: '', list: [] } };
@@ -364,9 +400,71 @@ async function listModels(p, key) {
     .filter(m => /^(gpt-|o\d|chatgpt-)/.test(m.id || '') && !/(audio|realtime|transcribe|tts|image|embedding|search|instruct|codex|moderation)/.test(m.id) && !/-\d{4}-\d{2}-\d{2}$/.test(m.id))
     .sort((a, b) => (b.created || 0) - (a.created || 0)).map(m => m.id);
 }
-async function callOnce(model, prompt, signal) {
+const BG_URL = 'https://generativelanguage.googleapis.com/v1beta/interactions', BG_REV = '2026-05-20', BG_KEY = 'opic-ai-bg-v1';
+function bgUsable(model) {
+  if (CONN.provider !== 'gemini' || isGemma(model)) return false;
+  try { return !((JSON.parse(localStorage.getItem(BG_KEY)) || {})[keyTag()] > Date.now()); } catch (e) { return true; }
+}
+function bgOff(ms) {
+  let o = {}; try { o = JSON.parse(localStorage.getItem(BG_KEY)) || {}; } catch (e) {}
+  o[keyTag()] = Date.now() + ms;
+  try { localStorage.setItem(BG_KEY, JSON.stringify(o)); } catch (e) {}
+}
+let aiBg = false;               // the current request runs as a background job
+function interactionText(d) {
+  const steps = Array.isArray(d && d.steps) ? d.steps : [];
+  let t = steps.filter(x => x && (!x.type || x.type === 'model_output')).flatMap(x => Array.isArray(x.content) ? x.content : [])
+    .filter(c => c && !c.thought && (c.type === 'text' || typeof c.text === 'string')).map(c => c.text || '').join('');
+  if (!t && Array.isArray(d && d.outputs)) t = d.outputs.filter(o => o && o.type === 'text').map(o => o.text || '').join('');
+  if (!t && d && typeof d.output_text === 'string') t = d.output_text;
+  return t;
+}
+// asks for a finished job until it is done; a dropped connection or a busy moment just means asking again a bit later
+async function pollInteraction(id, signal) {
+  const H = { 'x-goog-api-key': conn().key, 'Api-Revision': BG_REV };
+  let wait = 1500;
+  for (;;) {
+    await visiblePause(wait, signal);
+    let d;
+    try { d = await apiFetch(`${BG_URL}/${encodeURIComponent(id)}`, { signal, headers: H }); }
+    catch (e) {
+      if (e.code === 'cancelled' || e.code === 'bad_key') throw e;
+      if (['network', 'rate_limited', 'busy'].includes(e.code) || e.status >= 500) { wait = Math.min(wait * 2, 10000); continue; }
+      throw Object.assign(e, { bgSkip: true });
+    }
+    if (d.status === 'completed') return interactionText(d);
+    if (d.status && d.status !== 'in_progress') throw Object.assign(apiErr('upstream_error', 'interaction ' + d.status), { bgSkip: true });
+    wait = Math.min(wait + 500, 3000);
+  }
+}
+async function viaInteraction(model, prompt, signal, bg) {
+  let d;
+  const t0 = Date.now();
+  try {
+    d = await apiFetch(BG_URL, { method: 'POST', signal, headers: { 'Content-Type': 'application/json', 'x-goog-api-key': conn().key, 'Api-Revision': BG_REV },
+      body: JSON.stringify({ model, input: prompt, background: true }) });
+  } catch (e) {
+    if (e.code === 'cancelled' || e.code === 'bad_key') throw e;
+    // use the plain request now; try background again later (a connection dropped while away says nothing about the route)
+    if (!(e.code === 'network' && awaySince(t0))) bgOff(e.code === 'rate_limited' || e.code === 'busy' ? 10 * 60000 : e.code === 'network' ? 86400000 : 3600000);
+    throw Object.assign(e, { bgSkip: true });
+  }
+  if (!d || !d.id) { bgOff(86400000); throw Object.assign(apiErr('upstream_error', 'no interaction id'), { bgSkip: true }); }
+  if (bg.onJob) bg.onJob({ id: d.id, model });
+  aiBg = true;
+  try {
+    const text = d.status === 'completed' ? interactionText(d) : await pollInteraction(d.id, signal);
+    if (!text.trim()) { bgOff(86400000); throw Object.assign(apiErr('empty_completion'), { bgSkip: true }); }
+    return text;
+  } finally { aiBg = false; if (bg.onJob) bg.onJob(null); }
+}
+async function callOnce(model, prompt, signal, bg) {
   const p = CONN.provider, c = conn();
   let text = '';
+  if (p === 'gemini' && bg && bgUsable(model)) {
+    try { return await viaInteraction(model, prompt, signal, bg); }
+    catch (e) { if (!e.bgSkip) throw e; }        // background route not usable this time: plain request below
+  }
   if (p === 'gemini') {
     const post = cfg => apiFetch(`https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`, {
       method: 'POST', signal, headers: { 'Content-Type': 'application/json', 'x-goog-api-key': c.key },
@@ -508,21 +606,21 @@ const MAX_TRIES = 10;
 // Runs one request, moving down the model order when a model is spent, swamped or failing on the server side.
 let aiNow = '';                 // own-key mode: the model being asked right now, for the waiting line
 async function withFallback(order, run, signal, opts) {
-  const o = opts || {}, want = order[0], errs = [], wait = o.wait || secs(60), end = Date.now() + (o.total || secs(160));
+  const o = opts || {}, want = order[0], errs = [], wait = o.wait || secs(60), total = o.total || secs(160), clock = visibleClock();
   order = order.slice();
-  let cause = null, again = true, tries = 0;
+  let cause = null, again = true, tries = 0, back = 0;
   try {
     for (let i = 0; i < order.length && tries < (o.max || MAX_TRIES); i++) {
       const m = order[i];
       if (signal && signal.aborted) throw apiErr('cancelled');
       if (limitOf(m)) continue;
-      const left = end - Date.now();
+      const left = total - clock.used();
       if (left < 1000) { errs.push(Object.assign(apiErr('slow'), { model: m })); break; }
       tries++;
       const ac = new AbortController(), relay = () => ac.abort();
       if (signal) signal.addEventListener('abort', relay, { once: true });
       let late = false;
-      const timer = setTimeout(() => { late = true; ac.abort(); }, Math.min(wait, left));
+      const t0 = Date.now(), stopTimer = visibleTimer(Math.min(wait, left), () => { late = true; ac.abort(); });
       aiNow = m;
       try {
         const out = await run(m, ac.signal);
@@ -533,6 +631,7 @@ async function withFallback(order, run, signal, opts) {
         if (signal && signal.aborted) throw apiErr('cancelled');
         const e = late ? apiErr('slow') : e0;                 // this attempt ran out of time; not the person's cancel
         if (e.code === 'cancelled') throw e;
+        if (e.code === 'network' && awaySince(t0) && back < 3) { back++; tries--; i--; await whenVisible(signal); continue; }   // cut off while you were away
         e.model = m; errs.push(e); if (m === want) cause = e;
         if (e.code === 'slow') { if (wait <= left) markSlow(m); continue; }
         if (e.code === 'gone') {                 // remember it, and try the replacement Google names right after
@@ -546,9 +645,9 @@ async function withFallback(order, run, signal, opts) {
         if (e.code === 'busy' || (e.code === 'upstream_error' && e.status >= 500)) continue;
         if (o.anyError && !['bad_key', 'network', 'rate_limited'].includes(e.code)) continue;
         throw e;
-      } finally { clearTimeout(timer); if (signal) signal.removeEventListener('abort', relay); }
+      } finally { stopTimer(); if (signal) signal.removeEventListener('abort', relay); }
     }
-  } finally { aiNow = ''; }
+  } finally { aiNow = ''; clock.stop(); }
   throw outOfModels(order, errs);
 }
 async function callModel(prompt, opts) {
@@ -557,7 +656,8 @@ async function callModel(prompt, opts) {
   const want = (opts && opts.modelTier === 'complex' && c.grade) || c.model;   // grading may use a stronger model
   if (!want) throw apiErr('no_model');
   const heavy = opts && opts.modelTier === 'complex';       // grading reads all fifteen answers
-  return withFallback(textOrder(want), (m, sig) => callOnce(m, prompt, sig), signal, { wait: secs(heavy ? 120 : 60), total: secs(heavy ? 300 : 160) });
+  const bg = opts && opts.background ? { onJob: opts.onJob || null } : null;
+  return withFallback(textOrder(want), (m, sig) => callOnce(m, prompt, sig, bg), signal, { wait: secs(heavy ? 120 : 60), total: secs(heavy ? 300 : 160) });
 }
 function parseLoose(text) {
   const tries = [text, (text.match(/```(?:json)?\s*([\s\S]*?)```/) || [])[1]];
@@ -1132,18 +1232,32 @@ const untilAbort = (p, signal) => new Promise((res, rej) => {
   if (signal.aborted) rej(apiErr('cancelled')); else signal.addEventListener('abort', () => rej(apiErr('cancelled')), { once: true });
 });
 function waitLine(el, base, ctl, limitMs, quiet) {
-  const t0 = Date.now();
+  const t0 = Date.now(), clock = visibleClock();
   const paint = () => {
     if (!el || !el.isConnected || (quiet && quiet())) return;
-    const sec = Math.floor((Date.now() - t0) / 1000);
-    let t = base + (sec >= 2 ? ` · ${sec}초째` : '…') + (STANDALONE && aiNow ? ` · ${aiNow}` : '');
-    if (!STANDALONE && !CAP.sampleUsed && Date.now() - t0 > secs(12)) t += '. 처음 쓰는 거라면 Claude가 허용할지 물어볼 수 있어요. 허용 창이 떴는지 확인해 주세요.';
+    const sec = Math.floor((Date.now() - t0) / 1000), ago = sec < 60 ? sec + '초째' : Math.floor(sec / 60) + '분 ' + (sec % 60) + '초째';
+    let t = base + (sec >= 2 ? ` · ${ago}` : '…') + (STANDALONE && aiNow ? ` · ${aiNow}` : '');
+    if (STANDALONE && aiBg) t += ' · 잠깐 다른 앱을 봐도 계속돼요';
+    if (!STANDALONE && !CAP.sampleUsed && clock.used() > secs(12)) t += '. 처음 쓰는 거라면 Claude가 허용할지 물어볼 수 있어요. 허용 창이 떴는지 확인해 주세요.';
     el.textContent = t;
   };
-  const iv = setInterval(paint, 1000), cut = setTimeout(() => { ctl.timedOut = true; ctl.abort(); }, limitMs);
+  const iv = setInterval(paint, 1000), stopCut = visibleTimer(limitMs, () => { ctl.timedOut = true; ctl.abort(); });
   paint();
-  return () => { clearInterval(iv); clearTimeout(cut); };
+  return () => { clearInterval(iv); stopCut(); clock.stop(); };
 }
+// runs a request again (twice at most) when it broke while you were away, once you are back on the page
+async function untilBack(run, ctl) {
+  for (let round = 0; ; round++) {
+    const t = Date.now();
+    try { return await run(); }
+    catch (e) {
+      const code = e && e.code;
+      if (ctl.signal.aborted || round >= 2 || !awaySince(t) || !['network', 'upstream_error', 'cancelled', 'empty_completion', 'busy'].includes(code)) throw e;
+      await whenVisible(ctl.signal);
+    }
+  }
+}
+const BG_OPTS = extra => (STANDALONE ? Object.assign({ background: true }, extra) : {});
 async function startExam() {
   if (busy) { busy.abort(); return; }
   const btn = $('#startBtn'), st = $('#genStatus'), mode = S.prefs.mode;
@@ -1158,7 +1272,7 @@ async function startExam() {
   const bp = buildBlueprint(S.prefs);
   let arr;
   try {
-    arr = await untilAbort(sample.json(genPrompt(bp, S.prefs), { modelTier: 'default', cache: false, signal: ctl.signal }), ctl.signal);
+    arr = await untilBack(() => untilAbort(sample.json(genPrompt(bp, S.prefs), Object.assign({ modelTier: 'default', cache: false, signal: ctl.signal }, BG_OPTS())), ctl.signal), ctl);
   } catch (e) { return ctl.timedOut ? fail(SLOW_MSG, apiErr('slow')) : fail(aiError(e), e); }
   stopWait(); CAP.sampleUsed = true;
   if (Array.isArray(arr) && arr.length === 15) arr = arr.slice(1);
@@ -1471,8 +1585,8 @@ async function studyFeedback() {
   if (!sample) return fail('AI에 연결하지 못했어요. Claude에 로그인한 상태에서 이 페이지를 다시 열어 주세요.');
   let text;
   try {
-    text = (await untilAbort(sample(studyPrompt(E.questions[i], E.answers[i]), { modelTier: 'default', signal: ctl.signal,
-      onText: ({ text }) => { if (here()) body.innerHTML = fbHtml(parseStudy(text), ''); } }), ctl.signal)).text;
+    text = (await untilBack(() => untilAbort(sample(studyPrompt(E.questions[i], E.answers[i]), Object.assign({ modelTier: 'default', signal: ctl.signal,
+      onText: ({ text }) => { if (here()) body.innerHTML = fbHtml(parseStudy(text), ''); } }, BG_OPTS())), ctl.signal), ctl)).text;
   } catch (e) { return ctl.timedOut ? fail(SLOW_MSG, apiErr('slow')) : fail(aiError(e), e); }
   if (ctl.signal.aborted) return fail('');
   stopWait(); CAP.sampleUsed = true;
@@ -1504,7 +1618,7 @@ function askQuit() {
     <button type="button" class="btn link" id="quitDrop">기록 버리고 처음으로</button>
     <button type="button" class="btn link" id="quitNo">계속 보기</button>`;
 }
-function goHome() { stopSpeaking(); speakNote = null; clearInterval(tick); if (busy) busy.abort(); busy = null; S.phase = 'setup'; S.exam = null; S.result = null; save(); render(); }
+function goHome() { stopSpeaking(); speakNote = null; clearInterval(tick); if (busy) busy.abort(); busy = null; S.phase = 'setup'; S.exam = null; S.result = null; S.gradeJob = null; save(); render(); }
 
 /* ---------- done + grading ---------- */
 function renderDone() {
@@ -1521,8 +1635,11 @@ function renderDone() {
     <div id="gradeSwap"></div>
     <div class="row">${study ? '<button type="button" class="btn link" id="backBtn">문제로 돌아가기</button>' : ''}<button type="button" class="btn link" id="homeBtn">${study ? '처음으로' : '채점 없이 처음으로'}</button></div>
   </section>`;
+  const job = S.gradeJob;
+  if (job && STANDALONE && answered && job.key === keyTag() && Date.now() - job.at < 30 * 60000) setTimeout(() => { if (S.phase === 'done' && !busy) grade(job); }, 0);
+  else if (job) { S.gradeJob = null; save(); }
 }
-async function grade() {
+async function grade(resume) {
   if (busy) { busy.abort(); return; }
   const btn = $('#gradeBtn'), st = $('#gradeStatus'), t0 = Date.now(), label = btn.textContent;
   const ctl = busy = new AbortController();
@@ -1535,9 +1652,16 @@ async function grade() {
   if (ctl.signal.aborted) return ctl.timedOut ? fail(SLOW_MSG, apiErr('slow')) : fail('');
   if (!sample) return fail('AI에 연결하지 못했어요. Claude에 로그인한 상태에서 이 페이지를 다시 열어 주세요.');
   let raw;
-  try {
-    raw = await untilAbort(sample.json(gradePrompt(S.exam), { modelTier: 'complex', effort: 'high', cache: false, signal: ctl.signal,
-      onText: ({ text }) => { streamed = true; st.textContent = `채점 결과를 정리하고 있어요… ${Math.round((Date.now() - t0) / 1000)}초 (${text.length}자)`; } }), ctl.signal);
+  const onJob = j => { S.gradeJob = j ? { id: j.id, model: j.model, at: Date.now(), key: keyTag() } : null; save(); };
+  if (resume) {                                  // the page was closed or reloaded while grading ran as a job: pick its result up
+    aiNow = resume.model; aiBg = true;
+    try { raw = parseLoose(await untilAbort(pollInteraction(resume.id, ctl.signal), ctl.signal)); }
+    catch (e) { if (ctl.signal.aborted) return ctl.timedOut ? fail(SLOW_MSG, apiErr('slow')) : fail(''); }   // job gone or failed: grade again below
+    finally { aiNow = ''; aiBg = false; S.gradeJob = null; save(); }
+  }
+  if (!raw) try {
+    raw = await untilBack(() => untilAbort(sample.json(gradePrompt(S.exam), Object.assign({ modelTier: 'complex', effort: 'high', cache: false, signal: ctl.signal,
+      onText: ({ text }) => { streamed = true; st.textContent = `채점 결과를 정리하고 있어요… ${Math.round((Date.now() - t0) / 1000)}초 (${text.length}자)`; } }, BG_OPTS({ onJob }))), ctl.signal), ctl);
   } catch (e) { return ctl.timedOut ? fail(SLOW_MSG, apiErr('slow')) : fail(aiError(e), e); }
   stopWait(); CAP.sampleUsed = true;
   try { S.result = normResult(raw, S.exam.questions.length); } catch (e) { return fail('채점 결과가 온전히 오지 않았어요. 다시 눌러 주세요.'); }
@@ -1594,7 +1718,7 @@ async function modelAnswer(btn) {
   const sample = await untilAbort(pSample, ctl.signal).catch(() => null);
   if (!sample) { stopWait(); out.textContent = ctl.timedOut ? SLOW_MSG : 'AI에 연결하지 못했어요.'; btn.disabled = false; return; }
   try {
-    const r = await untilAbort(sample(modelPrompt(S.exam.questions[i], S.exam.answers[i], S.result.level), { modelTier: 'default', signal: ctl.signal, onText: ({ text }) => { streamed = true; out.textContent = text; } }), ctl.signal);
+    const r = await untilBack(() => untilAbort(sample(modelPrompt(S.exam.questions[i], S.exam.answers[i], S.result.level), Object.assign({ modelTier: 'default', signal: ctl.signal, onText: ({ text }) => { streamed = true; out.textContent = text; } }, BG_OPTS())), ctl.signal), ctl);
     stopWait(); CAP.sampleUsed = true;
     out.textContent = r.text; btn.hidden = true;
   } catch (e) {
