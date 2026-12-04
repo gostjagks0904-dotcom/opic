@@ -303,6 +303,8 @@ function adopt(data) {
 
 /* ---------- standalone mode: opened outside Claude, the page calls Gemini or OpenAI with the user's own API key ---------- */
 const STANDALONE = !(window.claude && typeof window.claude.use === 'function');
+const WAIT_SCALE = Math.min(1, Math.max(0.001, +window.__OPIC_TEST_WAIT || 1));   // 1 in real use
+const secs = n => n * 1000 * WAIT_SCALE;
 const CONN_KEY = 'opic-ai-conn-v1';
 const PROVIDERS = { gemini: 'Gemini', openai: 'OpenAI' };
 let CONN = { provider: 'gemini', gemini: { key: '', model: '', grade: '', list: [] }, openai: { key: '', model: '', grade: '', list: [] } };
@@ -366,9 +368,13 @@ async function callOnce(model, prompt, signal) {
   const p = CONN.provider, c = conn();
   let text = '';
   if (p === 'gemini') {
-    const d = await apiFetch(`https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`, {
+    const post = cfg => apiFetch(`https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`, {
       method: 'POST', signal, headers: { 'Content-Type': 'application/json', 'x-goog-api-key': c.key },
-      body: JSON.stringify({ contents: [{ role: 'user', parts: [{ text: prompt }] }] }) });
+      body: JSON.stringify(Object.assign({ contents: [{ role: 'user', parts: [{ text: prompt }] }] }, cfg ? { generationConfig: cfg } : {})) });
+    const quick = /^gemma-4/.test(model) ? { thinkingConfig: { thinkingLevel: 'minimal' } } : null;
+    let d;
+    try { d = await post(quick); }
+    catch (e) { if (!quick || e.code !== 'upstream_error' || e.status !== 400) throw e; d = await post(null); }
     const cand = d.candidates && d.candidates[0];
     text = ((cand && cand.content && cand.content.parts) || []).filter(x => !x.thought).map(x => x.text || '').join('');
     if (!text && d.promptFeedback && d.promptFeedback.blockReason) throw apiErr('refused', d.promptFeedback.blockReason);
@@ -420,6 +426,11 @@ function markGone(m, next) {
   try { localStorage.setItem(LIM_KEY, JSON.stringify(st)); } catch (x) {}
 }
 const goneOf = m => { const L = limitOf(m); return !!(L && L.gone); };
+function markSlow(m) {
+  const st = limStore(), t = Date.now() + 10 * 60000;
+  st[limId(m)] = { until: t, show: t, slow: true };
+  try { localStorage.setItem(LIM_KEY, JSON.stringify(st)); } catch (x) {}
+}
 function clearGone() {
   const st = limStore(), pre = CONN.provider + ':' + keyTag() + ':';
   for (const k in st) if (k.indexOf(pre) === 0 && st[k].gone) delete st[k];
@@ -461,6 +472,7 @@ let lastNotice = '';
 function switchNotice(want, m, cause) {
   const L = limitOf(want);
   let msg = L && L.gone ? `${want} 모델은 이 키로는 더 이상 쓸 수 없어서 ${m} 모델이 대신 답했어요.`
+    : L && L.slow ? `${want} 모델이 너무 오래 답하지 않아서 이번에는 ${m} 모델이 답했어요.`
     : L && L.zero ? `${want} 모델은 무료로는 쓸 수 없어서 ${m} 모델이 대신 답했어요.`
     : L ? (L.daily ? `${want} 모델은 오늘 무료 한도를 다 썼어요. ${resetLabel(L.show)}까지는 ${m} 모델로 이어서 할게요.` : `${want} 모델이 잠깐 한도에 걸려서 이번에는 ${m} 모델이 답했어요.`)
     : cause && cause.code === 'busy' ? `${want} 모델에 요청이 몰려서 이번에는 ${m} 모델이 대신 답했어요.` : `${want} 모델이 응답하지 않아서 이번에는 ${m} 모델이 대신 답했어요.`;
@@ -481,47 +493,62 @@ function settleGone(m) {
   if (note) { lastNotice = note; toast(note); }
 }
 function outOfModels(order, errs) {
+  if (!order.length) return apiErr('no_models');
   const lims = order.map(limitOf);
   if (lims.length && lims.every(Boolean)) {
     const live = lims.filter(l => !l.gone);
     if (!live.length) return apiErr('no_models');
+    if (!live.every(l => l.daily) && live.some(l => l.slow)) return apiErr('slow');
     return Object.assign(apiErr('rate_limited', ''), { all: true, daily: live.every(l => l.daily), show: Math.min.apply(null, live.map(l => l.show || l.until)) });
   }
   const real = errs.filter(e => e.code !== 'gone');           // say what actually blocked the request, not that an old model is retired
-  return real.find(e => e.code === 'busy') || real.pop() || errs.pop() || apiErr('upstream_error');
+  return real.find(e => e.code === 'busy') || real.find(e => e.code === 'slow') || real.pop() || errs.pop() || apiErr('upstream_error');
 }
 const MAX_TRIES = 10;
 // Runs one request, moving down the model order when a model is spent, swamped or failing on the server side.
+let aiNow = '';                 // own-key mode: the model being asked right now, for the waiting line
 async function withFallback(order, run, signal, opts) {
-  const o = opts || {}, want = order[0], errs = [];
+  const o = opts || {}, want = order[0], errs = [], wait = o.wait || secs(60), end = Date.now() + (o.total || secs(160));
   order = order.slice();
   let cause = null, again = true, tries = 0;
-  for (let i = 0; i < order.length && tries < (o.max || MAX_TRIES); i++) {
-    const m = order[i];
-    if (signal && signal.aborted) throw apiErr('cancelled');
-    if (limitOf(m)) continue;
-    tries++;
-    try {
-      const out = await run(m);
-      if (m !== want) switchNotice(want, m, cause);
-      settleGone(m);
-      return out;
-    } catch (e) {
-      if (e.code === 'cancelled' || (signal && signal.aborted)) throw apiErr('cancelled');
-      e.model = m; errs.push(e); if (m === want) cause = e;
-      if (e.code === 'gone') {                 // remember it, and try the replacement Google names right after
-        markGone(m, e.next); tries--;
-        const nx = e.next, k = order.indexOf(nx);
-        if (nx && nx !== m && !limitOf(nx) && !(o.audio && isGemma(nx)) && (k === -1 || k > i)) { if (k > i) order.splice(k, 1); order.splice(i + 1, 0, nx); }
-        continue;
-      }
-      if (e.code === 'rate_limited' && !e.billing) { markLimited(m, e); continue; }
-      if (e.code === 'busy' && m === want && again) { again = false; tries--; await pause(1500, signal); i--; continue; }   // a spike often clears within moments
-      if (e.code === 'busy' || (e.code === 'upstream_error' && e.status >= 500)) continue;
-      if (o.anyError && !['bad_key', 'network', 'rate_limited'].includes(e.code)) continue;
-      throw e;
+  try {
+    for (let i = 0; i < order.length && tries < (o.max || MAX_TRIES); i++) {
+      const m = order[i];
+      if (signal && signal.aborted) throw apiErr('cancelled');
+      if (limitOf(m)) continue;
+      const left = end - Date.now();
+      if (left < 1000) { errs.push(Object.assign(apiErr('slow'), { model: m })); break; }
+      tries++;
+      const ac = new AbortController(), relay = () => ac.abort();
+      if (signal) signal.addEventListener('abort', relay, { once: true });
+      let late = false;
+      const timer = setTimeout(() => { late = true; ac.abort(); }, Math.min(wait, left));
+      aiNow = m;
+      try {
+        const out = await run(m, ac.signal);
+        if (m !== want) switchNotice(want, m, cause);
+        settleGone(m);
+        return out;
+      } catch (e0) {
+        if (signal && signal.aborted) throw apiErr('cancelled');
+        const e = late ? apiErr('slow') : e0;                 // this attempt ran out of time; not the person's cancel
+        if (e.code === 'cancelled') throw e;
+        e.model = m; errs.push(e); if (m === want) cause = e;
+        if (e.code === 'slow') { if (wait <= left) markSlow(m); continue; }
+        if (e.code === 'gone') {                 // remember it, and try the replacement Google names right after
+          markGone(m, e.next); tries--;
+          const nx = e.next, k = order.indexOf(nx);
+          if (nx && nx !== m && !limitOf(nx) && !(o.audio && isGemma(nx)) && (k === -1 || k > i)) { if (k > i) order.splice(k, 1); order.splice(i + 1, 0, nx); }
+          continue;
+        }
+        if (e.code === 'rate_limited' && !e.billing) { markLimited(m, e); continue; }
+        if (e.code === 'busy' && m === want && again) { again = false; tries--; await pause(1500, signal); i--; continue; }   // a spike often clears within moments
+        if (e.code === 'busy' || (e.code === 'upstream_error' && e.status >= 500)) continue;
+        if (o.anyError && !['bad_key', 'network', 'rate_limited'].includes(e.code)) continue;
+        throw e;
+      } finally { clearTimeout(timer); if (signal) signal.removeEventListener('abort', relay); }
     }
-  }
+  } finally { aiNow = ''; }
   throw outOfModels(order, errs);
 }
 async function callModel(prompt, opts) {
@@ -529,7 +556,8 @@ async function callModel(prompt, opts) {
   if (!c.key) throw apiErr('no_key');
   const want = (opts && opts.modelTier === 'complex' && c.grade) || c.model;   // grading may use a stronger model
   if (!want) throw apiErr('no_model');
-  return withFallback(textOrder(want), m => callOnce(m, prompt, signal), signal);
+  const heavy = opts && opts.modelTier === 'complex';       // grading reads all fifteen answers
+  return withFallback(textOrder(want), (m, sig) => callOnce(m, prompt, sig), signal, { wait: secs(heavy ? 120 : 60), total: secs(heavy ? 300 : 160) });
 }
 function parseLoose(text) {
   const tries = [text, (text.match(/```(?:json)?\s*([\s\S]*?)```/) || [])[1]];
@@ -659,13 +687,14 @@ async function transcribe(blob, signal, about) {
   if (!conn().key) throw apiErr('no_key');
   const order = hearOrder();
   if (!order.length) throw apiErr('no_model');
-  const run = m => hearWith(m, blob, signal, about), opts = { max: 4, anyError: true, audio: true };   // each try uploads the recording again, so fewer
-  try { return await withFallback(order, run, signal, opts); }
+  const end = Date.now() + secs(100), run = (m, sig) => hearWith(m, blob, sig, about);
+  const opts = () => ({ max: 4, anyError: true, audio: true, wait: secs(45), total: end - Date.now() });   // each try uploads the recording again, so fewer
+  try { return await withFallback(order, run, signal, opts()); }
   catch (e) {
     if (e.all) e.audio = true;
-    if (['cancelled', 'bad_key', 'network'].includes(e.code) || e.all || e.billing) throw e;
+    if (['cancelled', 'bad_key', 'network', 'slow'].includes(e.code) || e.all || e.billing || end - Date.now() < secs(15)) throw e;
     await pause(2500, signal);                      // one more pass after a short wait: blips often clear
-    try { return await withFallback(order, run, signal, opts); } catch (e2) { if (e2.all) e2.audio = true; throw e2; }
+    try { return await withFallback(order, run, signal, opts()); } catch (e2) { if (e2.all) e2.audio = true; throw e2; }
   }
 }
 function recordDictation() {
@@ -725,7 +754,7 @@ function recordDictation() {
   const run = (blob, why) => {
     kept = null; dropped = false;
     set('finishing'); note('답변을 글로 옮기고 있어요…');
-    const c = ctl = new AbortController(), timer = setTimeout(() => c.abort(), 75000);
+    const c = ctl = new AbortController(), timer = setTimeout(() => c.abort(), secs(110));
     running = (async () => {
       let text = '', err = null;
       try { text = await transcribe(blob, c.signal, about); } catch (e) { err = e; }
@@ -820,6 +849,7 @@ function aiError(e) {
   if (c === 'no_key' || c === 'no_model') return 'API 키와 모델이 아직 없어요. 처음 화면의 AI 연결에서 키를 넣고 연결 확인을 눌러 주세요.';
   if (c === 'bad_key') return 'API 키가 맞지 않거나 권한이 없어요. 처음 화면의 AI 연결에서 키를 확인해 주세요.' + tail;
   if (c === 'network') return 'AI 서버에 연결하지 못했어요. 인터넷 연결을 확인한 뒤 다시 눌러 주세요.' + tail;
+  if (c === 'slow') return `AI가 너무 오래 답하지 않아서 멈췄어요. ${STANDALONE ? '잠시 뒤에 다시 누르거나 다른 모델로 바꿔 주세요.' : '잠시 뒤에 다시 눌러 주세요.'}`;
   if (c === 'gone') return `${e.model || '이'} 모델은 이 키로는 더 이상 쓸 수 없어요. 다른 모델로 바꿔 주세요.`;
   if (c === 'no_models') return `이 키로 쓸 수 있는 ${STANDALONE ? PROVIDERS[CONN.provider] + ' ' : ''}모델을 찾지 못했어요. 처음 화면의 AI 연결에서 연결 확인을 다시 눌러 주세요.`;
   if (c === 'busy') return `지금 ${STANDALONE ? PROVIDERS[CONN.provider] : 'AI'} 서버에 요청이 몰려서 답을 받지 못했어요. 키나 설정 문제가 아니에요. 잠시 뒤에 다시 누르거나 다른 모델로 바꿔 주세요.`;
@@ -1018,12 +1048,12 @@ function paintSetup() {
 const startLabel = () => (S.prefs.mode === 'study' ? '새 문제로 학습 시작' : '새 문제로 시험 시작');
 // picker shown under an AI error: preselects a model that can answer now; the button applies it and runs the request again
 function swapHtml(where, kind, e) {
-  if (!STANDALONE || !e || e.billing || !['rate_limited', 'busy', 'upstream_error', 'empty_completion', 'gone'].includes(e.code)) return '';
+  if (!STANDALONE || !e || e.billing || !['rate_limited', 'busy', 'upstream_error', 'empty_completion', 'gone', 'slow'].includes(e.code)) return '';
   const c = conn(), cur = kind === 'grade' ? (c.grade || c.model) : c.model;
   const list = fallbackOrder([cur], kind === 'hear');               // recommended order; models this key can't use are left out
   if (list.length < 2 || list.every(limitOf)) return '';          // nothing to switch to until the allowances reset
   const pick = list.find(m => m !== cur && !limitOf(m)) || cur;
-  const tag = m => { const L = limitOf(m); return L ? (L.zero ? ' · 무료로는 못 씀' : L.daily ? ' · 오늘 한도 끝' : ' · 잠깐 한도') : m === cur ? ' · 지금 모델' : isGemma(m) ? ' · 공개 모델' : ''; };
+  const tag = m => { const L = limitOf(m); return L ? (L.zero ? ' · 무료로는 못 씀' : L.daily ? ' · 오늘 한도 끝' : L.slow ? ' · 응답 느림' : ' · 잠깐 한도') : m === cur ? ' · 지금 모델' : isGemma(m) ? ' · 공개 모델' : ''; };
   return `<div class="swap">
     <label class="field" for="swap-${where}"><span>다른 모델로 바꾸기</span>
       <select id="swap-${where}" data-kind="${kind}">${list.map(m => `<option value="${esc(m)}"${m === pick ? ' selected' : ''}>${esc(m)}${tag(m)}</option>`).join('')}</select></label>
@@ -1094,21 +1124,43 @@ function paintCaps() {
   const sb = $('#startBtn'); if (sb && !busy) sb.disabled = CAP.sampleOff;
 }
 
+// shows how long a request has been waiting (and, with your own key, which model is being asked),
+// and stops it after limitMs so nothing spins forever
+const SLOW_MSG = '시간이 너무 오래 걸려서 멈췄어요. 다시 눌러 주세요.';
+const untilAbort = (p, signal) => new Promise((res, rej) => {
+  Promise.resolve(p).then(res, rej);
+  if (signal.aborted) rej(apiErr('cancelled')); else signal.addEventListener('abort', () => rej(apiErr('cancelled')), { once: true });
+});
+function waitLine(el, base, ctl, limitMs, quiet) {
+  const t0 = Date.now();
+  const paint = () => {
+    if (!el || !el.isConnected || (quiet && quiet())) return;
+    const sec = Math.floor((Date.now() - t0) / 1000);
+    let t = base + (sec >= 2 ? ` · ${sec}초째` : '…') + (STANDALONE && aiNow ? ` · ${aiNow}` : '');
+    if (!STANDALONE && !CAP.sampleUsed && Date.now() - t0 > secs(12)) t += '. 처음 쓰는 거라면 Claude가 허용할지 물어볼 수 있어요. 허용 창이 떴는지 확인해 주세요.';
+    el.textContent = t;
+  };
+  const iv = setInterval(paint, 1000), cut = setTimeout(() => { ctl.timedOut = true; ctl.abort(); }, limitMs);
+  paint();
+  return () => { clearInterval(iv); clearTimeout(cut); };
+}
 async function startExam() {
   if (busy) { busy.abort(); return; }
   const btn = $('#startBtn'), st = $('#genStatus'), mode = S.prefs.mode;
   const ctl = busy = new AbortController();
-  btn.textContent = '출제 취소'; st.className = 'status'; st.textContent = 'AI가 문제 15개를 새로 만드는 중이에요… 30초쯤 걸려요.';
+  btn.textContent = '출제 취소'; st.className = 'status';
+  const stopWait = waitLine(st, 'AI가 문제 15개를 새로 만드는 중이에요 (보통 30초쯤)', ctl, secs(200));
   const sw = $('#genSwap'); if (sw) sw.innerHTML = '';
-  const fail = (msg, err) => { if (busy === ctl) busy = null; if (S.phase !== 'setup') return; btn.textContent = startLabel(); st.className = 'status err'; st.textContent = msg; const w = $('#genSwap'); if (w) w.innerHTML = swapHtml('gen', 'model', err); paintCaps(); };
-  const sample = await pSample;
-  if (ctl.signal.aborted) return fail('');
+  const fail = (msg, err) => { stopWait(); if (busy === ctl) busy = null; if (S.phase !== 'setup') return; btn.textContent = startLabel(); st.className = 'status err'; st.textContent = msg; const w = $('#genSwap'); if (w) w.innerHTML = swapHtml('gen', 'model', err); paintCaps(); };
+  const sample = await untilAbort(pSample, ctl.signal).catch(() => null);
+  if (ctl.signal.aborted) return ctl.timedOut ? fail(SLOW_MSG, apiErr('slow')) : fail('');
   if (!sample) return fail('AI에 연결하지 못했어요. Claude에 로그인한 상태에서 이 페이지를 다시 열어 주세요.');
   const bp = buildBlueprint(S.prefs);
   let arr;
   try {
-    arr = await sample.json(genPrompt(bp, S.prefs), { modelTier: 'default', cache: false, signal: ctl.signal });
-  } catch (e) { return fail(aiError(e), e); }
+    arr = await untilAbort(sample.json(genPrompt(bp, S.prefs), { modelTier: 'default', cache: false, signal: ctl.signal }), ctl.signal);
+  } catch (e) { return ctl.timedOut ? fail(SLOW_MSG, apiErr('slow')) : fail(aiError(e), e); }
+  stopWait(); CAP.sampleUsed = true;
   if (Array.isArray(arr) && arr.length === 15) arr = arr.slice(1);
   if (!Array.isArray(arr) || arr.length !== 14 || !arr.every(t => typeof t === 'string' && t.trim().length > 10)) return fail('문제가 온전히 만들어지지 않았어요. 다시 눌러 주세요.');
   bp.questions.forEach((q, i) => { if (i > 0) q.text = arr[i - 1].trim(); });
@@ -1403,24 +1455,27 @@ async function studyFeedback() {
   const E = S.exam, i = E.idx, sheet = $('#fbSheet'), body = $('#fbBody');
   const ctl = busy = new AbortController();
   const here = () => S.phase === 'exam' && S.exam === E && E.idx === i && !!$('#fbBody');
+  let stopWait = () => {};
   const fail = (msg, err) => {
-    if (busy === ctl) busy = null;
+    stopWait(); if (busy === ctl) busy = null;
     if (!here()) return;
     if (msg) body.innerHTML = `<p class="status err">${esc(msg)}</p>${swapHtml('fb', 'model', err)}`; else sheet.hidden = true;
     syncExam(); paintCaps();
   };
-  sheet.hidden = false; body.innerHTML = '<p class="note">AI가 답변을 읽고 있어요…</p>'; syncExam();
+  sheet.hidden = false; body.innerHTML = '<p class="note" id="fbWait">AI가 답변을 읽고 있어요…</p>'; syncExam();
+  stopWait = waitLine($('#fbWait'), 'AI가 답변을 읽고 있어요', ctl, secs(180));
   sheet.scrollIntoView({ block: 'start' });
   if (!(await settleAnswer())) return fail('');
-  const sample = await pSample;
-  if (ctl.signal.aborted || !here()) return fail('');
+  const sample = await untilAbort(pSample, ctl.signal).catch(() => null);
+  if (ctl.signal.aborted || !here()) return ctl.timedOut ? fail(SLOW_MSG, apiErr('slow')) : fail('');
   if (!sample) return fail('AI에 연결하지 못했어요. Claude에 로그인한 상태에서 이 페이지를 다시 열어 주세요.');
   let text;
   try {
-    text = (await sample(studyPrompt(E.questions[i], E.answers[i]), { modelTier: 'default', signal: ctl.signal,
-      onText: ({ text }) => { if (here()) body.innerHTML = fbHtml(parseStudy(text), ''); } })).text;
-  } catch (e) { return fail(aiError(e), e); }
+    text = (await untilAbort(sample(studyPrompt(E.questions[i], E.answers[i]), { modelTier: 'default', signal: ctl.signal,
+      onText: ({ text }) => { if (here()) body.innerHTML = fbHtml(parseStudy(text), ''); } }), ctl.signal)).text;
+  } catch (e) { return ctl.timedOut ? fail(SLOW_MSG, apiErr('slow')) : fail(aiError(e), e); }
   if (ctl.signal.aborted) return fail('');
+  stopWait(); CAP.sampleUsed = true;
   const fb = parseStudy(text); fb.raw = text;
   E.fb[i] = fb; if (busy === ctl) busy = null; save();
   if (here()) { body.innerHTML = fbHtml(fb, text); syncExam(); }
@@ -1471,17 +1526,20 @@ async function grade() {
   if (busy) { busy.abort(); return; }
   const btn = $('#gradeBtn'), st = $('#gradeStatus'), t0 = Date.now(), label = btn.textContent;
   const ctl = busy = new AbortController();
-  btn.textContent = '채점 취소'; st.className = 'status'; st.textContent = 'AI가 답변을 읽고 있어요…';
+  btn.textContent = '채점 취소'; st.className = 'status';
+  let streamed = false;
+  const stopWait = waitLine(st, 'AI가 답변을 읽고 있어요 (1분쯤 걸릴 수 있어요)', ctl, secs(330), () => streamed);
   const sw = $('#gradeSwap'); if (sw) sw.innerHTML = '';
-  const fail = (msg, err) => { if (busy === ctl) busy = null; if (S.phase !== 'done' || !btn.isConnected) return; btn.textContent = label; btn.disabled = CAP.sampleOff; st.className = 'status err'; st.textContent = msg; const w = $('#gradeSwap'); if (w) w.innerHTML = swapHtml('grade', 'grade', err); };
-  const sample = await pSample;
-  if (ctl.signal.aborted) return fail('');
+  const fail = (msg, err) => { stopWait(); if (busy === ctl) busy = null; if (S.phase !== 'done' || !btn.isConnected) return; btn.textContent = label; btn.disabled = CAP.sampleOff; st.className = 'status err'; st.textContent = msg; const w = $('#gradeSwap'); if (w) w.innerHTML = swapHtml('grade', 'grade', err); };
+  const sample = await untilAbort(pSample, ctl.signal).catch(() => null);
+  if (ctl.signal.aborted) return ctl.timedOut ? fail(SLOW_MSG, apiErr('slow')) : fail('');
   if (!sample) return fail('AI에 연결하지 못했어요. Claude에 로그인한 상태에서 이 페이지를 다시 열어 주세요.');
   let raw;
   try {
-    raw = await sample.json(gradePrompt(S.exam), { modelTier: 'complex', effort: 'high', cache: false, signal: ctl.signal,
-      onText: ({ text }) => { st.textContent = `채점 결과를 정리하고 있어요… ${Math.round((Date.now() - t0) / 1000)}초 (${text.length}자)`; } });
-  } catch (e) { return fail(aiError(e), e); }
+    raw = await untilAbort(sample.json(gradePrompt(S.exam), { modelTier: 'complex', effort: 'high', cache: false, signal: ctl.signal,
+      onText: ({ text }) => { streamed = true; st.textContent = `채점 결과를 정리하고 있어요… ${Math.round((Date.now() - t0) / 1000)}초 (${text.length}자)`; } }), ctl.signal);
+  } catch (e) { return ctl.timedOut ? fail(SLOW_MSG, apiErr('slow')) : fail(aiError(e), e); }
+  stopWait(); CAP.sampleUsed = true;
   try { S.result = normResult(raw, S.exam.questions.length); } catch (e) { return fail('채점 결과가 온전히 오지 않았어요. 다시 눌러 주세요.'); }
   busy = null; S.phase = 'result'; save(); render();
 }
@@ -1529,14 +1587,19 @@ function renderResult() {
 }
 async function modelAnswer(btn) {
   const i = Number(btn.dataset.model), out = $('#model-' + i);
-  btn.disabled = true; out.hidden = false; out.textContent = '모범 답안을 쓰는 중이에요…';
-  const sample = await pSample;
-  if (!sample) { out.textContent = 'AI에 연결하지 못했어요.'; btn.disabled = false; return; }
+  btn.disabled = true; out.hidden = false;
+  const ctl = new AbortController();
+  let streamed = false;
+  const stopWait = waitLine(out, '모범 답안을 쓰는 중이에요', ctl, secs(180), () => streamed);
+  const sample = await untilAbort(pSample, ctl.signal).catch(() => null);
+  if (!sample) { stopWait(); out.textContent = ctl.timedOut ? SLOW_MSG : 'AI에 연결하지 못했어요.'; btn.disabled = false; return; }
   try {
-    const r = await sample(modelPrompt(S.exam.questions[i], S.exam.answers[i], S.result.level), { modelTier: 'default', onText: ({ text }) => { out.textContent = text; } });
+    const r = await untilAbort(sample(modelPrompt(S.exam.questions[i], S.exam.answers[i], S.result.level), { modelTier: 'default', signal: ctl.signal, onText: ({ text }) => { streamed = true; out.textContent = text; } }), ctl.signal);
+    stopWait(); CAP.sampleUsed = true;
     out.textContent = r.text; btn.hidden = true;
   } catch (e) {
-    out.textContent = (e && e.text ? e.text + '\n\n' : '') + aiError(e);
+    stopWait();
+    out.textContent = ctl.timedOut ? SLOW_MSG : (e && e.text ? e.text + '\n\n' : '') + aiError(e);
     btn.disabled = CAP.sampleOff;
   }
 }
